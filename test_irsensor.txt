@@ -1,0 +1,57 @@
+/*
+ * TEST: CliffTask only
+ * Chỉ đọc 4 cảm biến IR, in kết quả ra Serial
+ * Không motor, không còi, không sonar
+ */
+
+#include <Arduino_FreeRTOS.h>
+
+// =================== PIN IR ===================
+#define IR1_PIN 10   // bánh trên trái
+#define IR2_PIN 9    // bánh dưới trái
+#define IR3_PIN A4   // bánh dưới phải
+#define IR4_PIN A5   // bánh trên phải
+#define CLIFF_HIGH 1
+
+void CliffTask(void *) {
+  for (;;) {
+    bool ir1 = digitalRead(IR1_PIN) == CLIFF_HIGH;
+    bool ir2 = digitalRead(IR2_PIN) == CLIFF_HIGH;
+    bool ir3 = digitalRead(IR3_PIN) == CLIFF_HIGH;
+    bool ir4 = digitalRead(IR4_PIN) == CLIFF_HIGH;
+
+    Serial.print(F("[IR] TL=")); Serial.print(ir1);
+    Serial.print(F(" DL="));    Serial.print(ir2);
+    Serial.print(F(" DP="));    Serial.print(ir3);
+    Serial.print(F(" TP="));    Serial.print(ir4);
+    Serial.print(F("  ->  "));
+
+    if      (ir1 && ir4)        Serial.println(F("!! FRONT CLIFF (ca 2 banh truoc)"));
+    else if (ir1)               Serial.println(F("!! FRONT-LEFT CLIFF"));
+    else if (ir4)               Serial.println(F("!! FRONT-RIGHT CLIFF"));
+    else if (ir2 && ir3)        Serial.println(F("!! REAR CLIFF (ca 2 banh sau)"));
+    else if (ir2)               Serial.println(F("!! REAR-LEFT CLIFF"));
+    else if (ir3)               Serial.println(F("!! REAR-RIGHT CLIFF"));
+    else                        Serial.println(F("OK - an toan"));
+
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  Serial.println(F("=== Test: CliffTask ==="));
+  Serial.println(F("TL=tren trai  DL=duoi trai  DP=duoi phai  TP=tren phai"));
+  Serial.println(F("1 = phat hien mep roi  |  0 = binh thuong"));
+  Serial.println(F("------------------------------------------------------"));
+
+  pinMode(IR1_PIN, INPUT);
+  pinMode(IR2_PIN, INPUT);
+  pinMode(IR3_PIN, INPUT);
+  pinMode(IR4_PIN, INPUT);
+
+  xTaskCreate(CliffTask, "Clff", 96, NULL, 1, NULL);
+  vTaskStartScheduler();
+}
+
+void loop() {}

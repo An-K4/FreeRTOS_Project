@@ -1,0 +1,46 @@
+/*
+ * TEST: SensorTask only
+ * Chỉ đọc 3 sonar, in kết quả ra Serial
+ * Không motor, không còi
+ */
+
+#include <Arduino_FreeRTOS.h>
+#include <NewPing.h>
+
+#define TRIG_PIN   A0
+#define ECHO_FRONT A2
+#define ECHO_RIGHT A3
+#define ECHO_LEFT  A1
+#define MAX_DIST   200
+
+static NewPing sonar_front(TRIG_PIN, ECHO_FRONT, MAX_DIST);
+static NewPing sonar_left (TRIG_PIN, ECHO_LEFT,  MAX_DIST);
+static NewPing sonar_right(TRIG_PIN, ECHO_RIGHT, MAX_DIST);
+
+static int pingCm(NewPing &s) {
+  unsigned int d = s.ping_cm();
+  return d ? d : MAX_DIST;
+}
+
+void SensorTask(void *) {
+  for (;;) {
+    int f = pingCm(sonar_front); vTaskDelay(pdMS_TO_TICKS(50));
+    int l = pingCm(sonar_left);  vTaskDelay(pdMS_TO_TICKS(30));
+    int r = pingCm(sonar_right);
+
+    Serial.print(F("[SENSOR] F=")); Serial.print(f);
+    Serial.print(F(" L="));        Serial.print(l);
+    Serial.print(F(" R="));        Serial.println(r);
+
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  Serial.println(F("=== Test: SensorTask ==="));
+  xTaskCreate(SensorTask, "Snsr", 192, NULL, 1, NULL);
+  vTaskStartScheduler();
+}
+
+void loop() {}

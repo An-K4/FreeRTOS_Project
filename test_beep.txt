@@ -1,0 +1,41 @@
+/*
+ * TEST: BeepTask only
+ * FakeTrigger give semaphore mỗi 1 giây
+ * Không motor, không sonar
+ * Nghe còi kêu đúng tần số / thời lượng chưa -> chỉnh tại đây
+ */
+
+#include <Arduino_FreeRTOS.h>
+#include <semphr.h>
+#include <TimerFreeTone.h>
+
+#define SPEAKER_PIN 2
+#define BEEP_FREQ   1100  // Hz  - chỉnh tần số tại đây
+#define BEEP_DUR    120   // ms  - chỉnh thời lượng tại đây
+#define BEEP_EVERY  1000  // ms  - khoảng cách giữa các tiếng beep
+
+static SemaphoreHandle_t beepSem;
+
+void FakeTrigger(void *) {
+  for (;;) {
+    xSemaphoreGive(beepSem);
+    vTaskDelay(pdMS_TO_TICKS(BEEP_EVERY));
+  }
+}
+
+void BeepTask(void *) {
+  for (;;) {
+    if (xSemaphoreTake(beepSem, portMAX_DELAY) == pdTRUE) {
+      TimerFreeTone(SPEAKER_PIN, BEEP_FREQ, BEEP_DUR);
+    }
+  }
+}
+
+void setup() {
+  beepSem = xSemaphoreCreateBinary();
+  xTaskCreate(FakeTrigger, "Fake", 96, NULL, 2, NULL);
+  xTaskCreate(BeepTask,    "Beep", 96, NULL, 1, NULL);
+  vTaskStartScheduler();
+}
+
+void loop() {}

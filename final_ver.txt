@@ -1,0 +1,210 @@
+/*
+ * Robot tránh vật cản + chống rơi - FreeRTOS
+ * Bản PRODUCTION: motor + còi, không Serial
+ * 4 task: CliffTask | SensorTask | MotionTask | BeepTask
+ */
+
+#include <Arduino_FreeRTOS.h>
+#include <queue.h>
+#include <semphr.h>
+#include <AFMotor.h>
+#include <NewPing.h>
+#include "TimerFreeTone.h"
+
+// =================== PIN SONAR ===================
+#define TRIG_PIN    A0
+#define ECHO_FRONT  A2
+#define ECHO_RIGHT  A3
+#define ECHO_LEFT   A1
+#define MAX_DIST    200
+
+// =================== PIN IR ===================
+#define IR1_PIN 10   // bánh trên trái
+#define IR2_PIN 9    // bánh dưới trái
+#define IR3_PIN A4   // bánh dưới phải
+#define IR4_PIN A5   // bánh trên phải
+#define CLIFF_HIGH 1
+
+// =================== PIN LOA ===================
+#define SPEAKER_PIN 2
+
+// =================== Tham số ===================
+#define OBST_DIST  25
+#define SPD_FWD    100
+#define SPD_TURN   180
+#define SPD_BACK   130
+#define BACK_MS    300   // tăng từ 200->600ms để lùi xa hơn
+#define CLIFF_COOLDOWN 800 // ms chặn give beep liên tục
+#define TURN_MIN   280
+#define TURN_MAX   520
+
+// =================== Motors ===================
+static AF_DCMotor m1(1, MOTOR12_64KHZ);
+static AF_DCMotor m2(2, MOTOR12_64KHZ);
+static AF_DCMotor m3(3, MOTOR34_64KHZ);
+static AF_DCMotor m4(4, MOTOR34_64KHZ);
+
+// =================== RTOS objects ===================
+struct SensorData { int front, left, right; };
+
+static QueueHandle_t     sensorQ;
+static SemaphoreHandle_t beepSem;
+static SemaphoreHandle_t cliffSem;  // front cliff -> dừng + lùi
+static SemaphoreHandle_t cliffRearSem; // rear cliff -> dừng + tiến
+
+// =================== Motor helpers ===================
+static void drive(int a, int b, int c, int d) {
+  AF_DCMotor *M[4] = {&m1, &m2, &m3, &m4};
+  int v[4] = {a, b, c, d};
+  for (uint8_t i = 0; i < 4; i++) {
+    if      (v[i] > 0) M[i]->run(FORWARD);
+    else if (v[i] < 0) M[i]->run(BACKWARD);
+    else               M[i]->run(RELEASE);
+    M[i]->setSpeed(abs(v[i]));
+  }
+}
+
+static void motorStop()                { drive(0,0,0,0); }
+static void motorFwd(int s=SPD_FWD)   { drive(s,s,s,s); }
+static void motorBack(int s=SPD_BACK) { drive(-s,-s,-s,-s); }
+static void motorLeft(int s=SPD_TURN) { drive(-s,-s,s,s); }
+static void motorRight(int s=SPD_TURN){ drive(s,s,-s,-s); }
+
+// =================== Sonar ===================
+static NewPing sonar_front(TRIG_PIN, ECHO_FRONT, MAX_DIST);
+static NewPing sonar_left (TRIG_PIN, ECHO_LEFT,  MAX_DIST);
+static NewPing sonar_right(TRIG_PIN, ECHO_RIGHT, MAX_DIST);
+
+static int pingCm(NewPing &s) {
+  unsigned int d = s.ping_cm();
+  return d ? d : MAX_DIST;
+}
+
+// =================== TASK 1: Cliff (priority cao nhất) ===================
+void CliffTask(void *) {
+  TickType_t lastBeepTick = 0;
+  bool wasCliff = false;
+
+  for (;;) {
+    bool ir1 = digitalRead(IR1_PIN) == CLIFF_HIGH;
+    bool ir2 = digitalRead(IR2_PIN) == CLIFF_HIGH;
+    bool ir3 = digitalRead(IR3_PIN) == CLIFF_HIGH;
+    bool ir4 = digitalRead(IR4_PIN) == CLIFF_HIGH;
+
+    bool frontCliff = (ir1 || ir4);
+    bool rearCliff  = (ir2 || ir3);
+
+    if (frontCliff || rearCliff) {
+      // Chỉ give semaphore khi mới phát hiện (cạnh lên) HOẶC hết cooldown
+      TickType_t now = xTaskGetTickCount();
+      bool cooldownDone = (now - lastBeepTick) >= pdMS_TO_TICKS(CLIFF_COOLDOWN);
+
+      if (!wasCliff || cooldownDone) {
+        if (frontCliff) xSemaphoreGive(cliffSem);
+        if (rearCliff)  xSemaphoreGive(cliffRearSem);
+        xSemaphoreGive(beepSem);
+        lastBeepTick = now;
+      }
+      wasCliff = true;
+    } else {
+      wasCliff = false;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(30));
+  }
+}
+
+// =================== TASK 2: Sensor (sonar) ===================
+void SensorTask(void *) {
+  SensorData d;
+  for (;;) {
+    d.front = pingCm(sonar_front); vTaskDelay(pdMS_TO_TICKS(50));
+    d.left  = pingCm(sonar_left);  vTaskDelay(pdMS_TO_TICKS(30));
+    d.right = pingCm(sonar_right);
+    xQueueOverwrite(sensorQ, &d);
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+// =================== TASK 3: Motion ===================
+void MotionTask(void *) {
+  SensorData d;
+  for (;;) {
+    // Ưu tiên 1: cliff phía trước -> lùi + quay
+    if (xSemaphoreTake(cliffSem, 0) == pdTRUE) {
+      motorStop();
+      motorBack(); vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+      motorStop(); vTaskDelay(pdMS_TO_TICKS(50));
+      if (random(2)) motorLeft();
+      else           motorRight();
+      vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+      motorStop();
+    }
+    // Ưu tiên 2: cliff phía sau -> tiến + quay
+    else if (xSemaphoreTake(cliffRearSem, 0) == pdTRUE) {
+      motorStop();
+      motorFwd(); vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+      motorStop(); vTaskDelay(pdMS_TO_TICKS(50));
+      if (random(2)) motorLeft();
+      else           motorRight();
+      vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+      motorStop();
+    }
+    // Ưu tiên 3: vật cản sonar
+    else if (xQueueReceive(sensorQ, &d, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (d.front < OBST_DIST || d.left < OBST_DIST || d.right < OBST_DIST) {
+        xSemaphoreGive(beepSem);
+        motorStop();
+        motorBack(); vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+        motorStop(); vTaskDelay(pdMS_TO_TICKS(50));
+        if (d.right > d.left) motorRight();
+        else                   motorLeft();
+        vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+        motorStop();
+      } else {
+        motorFwd();
+        if (random(100) < 3) {
+          if (random(2)) motorLeft();
+          else           motorRight();
+          vTaskDelay(pdMS_TO_TICKS(150));
+          motorFwd();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// =================== TASK 4: Beep ===================
+void BeepTask(void *) {
+  for (;;) {
+    if (xSemaphoreTake(beepSem, portMAX_DELAY) == pdTRUE) {
+      motorStop();
+      TimerFreeTone(SPEAKER_PIN, 1100, 120);
+    }
+  }
+}
+
+// =================== SETUP ===================
+void setup() {
+  randomSeed(analogRead(0));
+
+  pinMode(IR1_PIN, INPUT);
+  pinMode(IR2_PIN, INPUT);
+  pinMode(IR3_PIN, INPUT);
+  pinMode(IR4_PIN, INPUT);
+
+  sensorQ      = xQueueCreate(1, sizeof(SensorData));
+  beepSem      = xSemaphoreCreateBinary();
+  cliffSem     = xSemaphoreCreateBinary();
+  cliffRearSem = xSemaphoreCreateBinary();
+
+  xTaskCreate(CliffTask,  "Clff", 96,  NULL, 3, NULL);
+  xTaskCreate(SensorTask, "Snsr", 192, NULL, 2, NULL);
+  xTaskCreate(MotionTask, "Motn", 160, NULL, 1, NULL);
+  xTaskCreate(BeepTask,   "Beep", 96,  NULL, 1, NULL);
+
+  vTaskStartScheduler();
+}
+
+void loop() {}

@@ -1,0 +1,177 @@
+/*
+ * final_ver_serial
+ * Doc sensor that (sonar + IR), in hanh dong gia len Serial
+ * Khong motor, khong coi that
+ * 4 task: CliffTask | SensorTask | MotionTask | BeepTask
+ */
+
+#include <Arduino_FreeRTOS.h>
+#include <queue.h>
+#include <semphr.h>
+#include <NewPing.h>
+
+// =================== PIN SONAR ===================
+#define TRIG_PIN   A0
+#define ECHO_FRONT A2
+#define ECHO_RIGHT A3
+#define ECHO_LEFT  A1
+#define MAX_DIST   200
+
+// =================== PIN IR ===================
+#define IR1_PIN 10   // banh tren trai
+#define IR2_PIN 9    // banh duoi trai
+#define IR3_PIN A4   // banh duoi phai
+#define IR4_PIN A5   // banh tren phai
+#define CLIFF_HIGH 1
+
+// =================== Nguong ===================
+#define OBST_DIST     25
+#define BACK_MS       600
+#define TURN_MIN      280
+#define TURN_MAX      520
+#define CLIFF_COOLDOWN 800
+
+// =================== RTOS objects ===================
+struct SensorData { int front, left, right; };
+
+static QueueHandle_t     sensorQ;
+static SemaphoreHandle_t beepSem;
+static SemaphoreHandle_t cliffSem;
+static SemaphoreHandle_t cliffRearSem;
+
+// =================== Sonar ===================
+static NewPing sonar_front(TRIG_PIN, ECHO_FRONT, MAX_DIST);
+static NewPing sonar_left (TRIG_PIN, ECHO_LEFT,  MAX_DIST);
+static NewPing sonar_right(TRIG_PIN, ECHO_RIGHT, MAX_DIST);
+
+static int pingCm(NewPing &s) {
+  unsigned int d = s.ping_cm();
+  return d ? d : MAX_DIST;
+}
+
+// =================== TASK 1: Cliff ===================
+void CliffTask(void *) {
+  TickType_t lastBeepTick = 0;
+  bool wasCliff = false;
+
+  for (;;) {
+    bool ir1 = digitalRead(IR1_PIN) == CLIFF_HIGH;
+    bool ir2 = digitalRead(IR2_PIN) == CLIFF_HIGH;
+    bool ir3 = digitalRead(IR3_PIN) == CLIFF_HIGH;
+    bool ir4 = digitalRead(IR4_PIN) == CLIFF_HIGH;
+
+    Serial.print(F("[IR] TL=")); Serial.print(ir1);
+    Serial.print(F(" DL="));    Serial.print(ir2);
+    Serial.print(F(" DP="));    Serial.print(ir3);
+    Serial.print(F(" TP="));    Serial.println(ir4);
+
+    bool frontCliff = (ir1 || ir4);
+    bool rearCliff  = (ir2 || ir3);
+
+    if (frontCliff || rearCliff) {
+      TickType_t now = xTaskGetTickCount();
+      bool cooldownDone = (now - lastBeepTick) >= pdMS_TO_TICKS(CLIFF_COOLDOWN);
+
+      if (!wasCliff || cooldownDone) {
+        if (frontCliff) {
+          Serial.println(F("[CLIFF]  !! FRONT CLIFF !!"));
+          xSemaphoreGive(cliffSem);
+        }
+        if (rearCliff) {
+          Serial.println(F("[CLIFF]  !! REAR CLIFF !!"));
+          xSemaphoreGive(cliffRearSem);
+        }
+        xSemaphoreGive(beepSem);
+        lastBeepTick = now;
+      }
+      wasCliff = true;
+    } else {
+      wasCliff = false;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(30));
+  }
+}
+
+// =================== TASK 2: Sensor ===================
+void SensorTask(void *) {
+  SensorData d;
+  for (;;) {
+    d.front = pingCm(sonar_front); vTaskDelay(pdMS_TO_TICKS(50));
+    d.left  = pingCm(sonar_left);  vTaskDelay(pdMS_TO_TICKS(30));
+    d.right = pingCm(sonar_right);
+
+    Serial.print(F("[SONAR] F=")); Serial.print(d.front);
+    Serial.print(F(" L="));       Serial.print(d.left);
+    Serial.print(F(" R="));       Serial.println(d.right);
+
+    xQueueOverwrite(sensorQ, &d);
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+// =================== TASK 3: Motion ===================
+void MotionTask(void *) {
+  SensorData d;
+  for (;;) {
+    if (xSemaphoreTake(cliffSem, 0) == pdTRUE) {
+      Serial.println(F("[MOTION] CLIFF FRONT -> BACK + TURN"));
+      vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+      vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+    }
+    else if (xSemaphoreTake(cliffRearSem, 0) == pdTRUE) {
+      Serial.println(F("[MOTION] CLIFF REAR -> FWD + TURN"));
+      vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+      vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+    }
+    else if (xQueueReceive(sensorQ, &d, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (d.front < OBST_DIST || d.left < OBST_DIST || d.right < OBST_DIST) {
+        xSemaphoreGive(beepSem);
+        Serial.print(F("[MOTION] OBSTACLE -> "));
+        if (d.right > d.left) Serial.println(F("BACK + TURN RIGHT"));
+        else                   Serial.println(F("BACK + TURN LEFT"));
+        vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+        vTaskDelay(pdMS_TO_TICKS(random(TURN_MIN, TURN_MAX)));
+      } else {
+        Serial.println(F("[MOTION] WANDER"));
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// =================== TASK 4: Beep ===================
+void BeepTask(void *) {
+  for (;;) {
+    if (xSemaphoreTake(beepSem, portMAX_DELAY) == pdTRUE) {
+      Serial.println(F("[BEEP]   *beep*"));
+    }
+  }
+}
+
+// =================== SETUP ===================
+void setup() {
+  Serial.begin(9600);
+  Serial.println(F("=== final_ver_serial ==="));
+
+  pinMode(IR1_PIN, INPUT);
+  pinMode(IR2_PIN, INPUT);
+  pinMode(IR3_PIN, INPUT);
+  pinMode(IR4_PIN, INPUT);
+
+  randomSeed(analogRead(0));
+
+  sensorQ      = xQueueCreate(1, sizeof(SensorData));
+  beepSem      = xSemaphoreCreateBinary();
+  cliffSem     = xSemaphoreCreateBinary();
+  cliffRearSem = xSemaphoreCreateBinary();
+
+  xTaskCreate(CliffTask,  "Clff", 96,  NULL, 3, NULL);
+  xTaskCreate(SensorTask, "Snsr", 192, NULL, 2, NULL);
+  xTaskCreate(MotionTask, "Motn", 160, NULL, 1, NULL);
+  xTaskCreate(BeepTask,   "Beep", 96,  NULL, 1, NULL);
+
+  vTaskStartScheduler();
+}
+
+void loop() {}

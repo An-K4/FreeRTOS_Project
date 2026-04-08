@@ -1,0 +1,94 @@
+/*
+ * TEST: MotionTask only
+ * Dùng FakeSensor để đẩy dữ liệu giả vào Queue
+ * Chỉnh front/left/right để giả các tình huống:
+ *   {10, 100, 100} -> vật cản phía trước -> lùi + rẽ
+ *   {100, 10, 100} -> vật cản bên trái   -> lùi + rẽ phải
+ *   {100, 100, 10} -> vật cản bên phải   -> lùi + rẽ trái
+ *   {100, 100, 100}-> thông thoáng       -> đi thẳng
+ * Không còi
+ */
+
+#include <Arduino_FreeRTOS.h>
+#include <queue.h>
+#include <AFMotor.h>
+
+#define OBST_DIST  25
+#define SPD_FWD    100
+#define SPD_TURN   180
+#define SPD_BACK   130
+#define BACK_MS    200
+#define TURN_MIN   280
+#define TURN_MAX   520
+
+static AF_DCMotor m1(1, MOTOR12_64KHZ);
+static AF_DCMotor m2(2, MOTOR12_64KHZ);
+static AF_DCMotor m3(3, MOTOR34_64KHZ);
+static AF_DCMotor m4(4, MOTOR34_64KHZ);
+
+struct SensorData { int front, left, right; };
+static QueueHandle_t sensorQ;
+
+static void drive(int a, int b, int c, int d) {
+  AF_DCMotor *M[4] = {&m1, &m2, &m3, &m4};
+  int v[4] = {a, b, c, d};
+  for (uint8_t i = 0; i < 4; i++) {
+    if      (v[i] > 0) M[i]->run(FORWARD);
+    else if (v[i] < 0) M[i]->run(BACKWARD);
+    else               M[i]->run(RELEASE);
+    M[i]->setSpeed(abs(v[i]));
+  }
+}
+
+static void motorStop()                { drive(0,0,0,0); }
+static void motorFwd(int s=SPD_FWD)   { drive(s,s,s,s); }
+static void motorBack(int s=SPD_BACK) { drive(-s,-s,-s,-s); }
+static void motorLeft(int s=SPD_TURN) { drive(-s,-s,s,s); }
+static void motorRight(int s=SPD_TURN){ drive(s,s,-s,-s); }
+
+// ---- Chỉnh dữ liệu giả tại đây ----
+void FakeSensor(void *) {
+  SensorData d = {10, 100, 100}; // <-- thay đổi để test tình huống khác
+  for (;;) {
+    xQueueOverwrite(sensorQ, &d);
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+void MotionTask(void *) {
+  SensorData d;
+  for (;;) {
+    if (xQueueReceive(sensorQ, &d, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (d.front < OBST_DIST || d.left < OBST_DIST || d.right < OBST_DIST) {
+        motorStop();
+        motorBack(); vTaskDelay(pdMS_TO_TICKS(BACK_MS));
+        motorStop(); vTaskDelay(pdMS_TO_TICKS(50));
+
+        uint16_t turnMs = random(TURN_MIN, TURN_MAX);
+        if (d.right > d.left) motorRight();
+        else                   motorLeft();
+        vTaskDelay(pdMS_TO_TICKS(turnMs));
+        motorStop();
+      } else {
+        motorFwd();
+        if (random(100) < 3) {
+          if (random(2)) motorLeft();
+          else           motorRight();
+          vTaskDelay(pdMS_TO_TICKS(150));
+          motorFwd();
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void setup() {
+  randomSeed(analogRead(0));
+  sensorQ = xQueueCreate(1, sizeof(SensorData));
+  xTaskCreate(FakeSensor, "Fake", 96,  NULL, 2, NULL);
+  xTaskCreate(MotionTask, "Motn", 160, NULL, 1, NULL);
+  vTaskStartScheduler();
+}
+
+void loop() {}
